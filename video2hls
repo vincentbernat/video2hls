@@ -6,7 +6,9 @@ The video will be converted to different resolutions, using different
 bitrates. A master playlist will be generated to be processed by an
 HLS client. A progressive MP4 version is also produced (to be used as
 a fallback), as well as a poster image. When the input video has
-chapters, they are written to a WebVTT chapter file.
+chapters, they are written to a WebVTT chapter file. With
+``--thumbnails``, thumbnail sheets are also produced, with a WebVTT
+file to use them as previews when seeking.
 
 There are many options, but not all of them are safe to change. For
 example, HLS is usually expecting AAC-LC as a codec for audio. This
@@ -48,6 +50,7 @@ import html
 import json
 import logging
 import logging.handlers
+import math
 import os
 import re
 import shlex
@@ -135,6 +138,16 @@ class Options(argparse.Namespace):
 
     chapters: bool
     chapters_filename: str
+
+    thumbnails: bool
+    thumbnails_interval: float
+    thumbnails_width: int
+    thumbnails_quality: int
+    thumbnails_grayscale: bool
+    thumbnails_columns: int
+    thumbnails_rows: int
+    thumbnails_filename: str
+    thumbnails_vtt_filename: str
 
     ffmpeg: str
     ffprobe: str
@@ -415,7 +428,7 @@ def parse_args() -> Options:
         help="keep all audio tracks in progressive MP4",
     )
 
-    g = parser.add_argument_group("poster option")
+    g = parser.add_argument_group("poster options")
     g.add_argument(
         "--poster",
         action=argparse.BooleanOptionalAction,
@@ -459,7 +472,7 @@ def parse_args() -> Options:
         help="poster maximum width (in pixels)",
     )
 
-    g = parser.add_argument_group("chapters option")
+    g = parser.add_argument_group("chapters options")
     g.add_argument(
         "--chapters",
         action=argparse.BooleanOptionalAction,
@@ -472,6 +485,69 @@ def parse_args() -> Options:
         default="chapters.vtt",
         type=str,
         help="WebVTT chapter filename",
+    )
+
+    g = parser.add_argument_group("thumbnails options")
+    g.add_argument(
+        "--thumbnails",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="generate thumbnail sheets and their WebVTT file",
+    )
+    g.add_argument(
+        "--thumbnails-interval",
+        metavar="DURATION",
+        default=5,
+        type=float,
+        help="time between two thumbnails (in seconds)",
+    )
+    g.add_argument(
+        "--thumbnails-width",
+        metavar="WIDTH",
+        default=160,
+        type=int,
+        help="thumbnail width (in pixels)",
+    )
+    g.add_argument(
+        "--thumbnails-quality",
+        metavar="Q",
+        default=50,
+        type=int,
+        help="thumbnail quality (from 0 to 100)",
+    )
+    g.add_argument(
+        "--thumbnails-grayscale",
+        default=False,
+        action=argparse.BooleanOptionalAction,
+        help="convert thumbnails to grayscale",
+    )
+    g.add_argument(
+        "--thumbnails-columns",
+        metavar="N",
+        default=5,
+        type=int,
+        help="number of thumbnails in a row of a sheet",
+    )
+    g.add_argument(
+        "--thumbnails-rows",
+        metavar="N",
+        default=5,
+        type=int,
+        help="number of thumbnails in a column of a sheet",
+    )
+    g.add_argument(
+        "--thumbnails-filename",
+        metavar="FILE",
+        default="thumbnails_{index}.jpg",
+        type=str,
+        help="pattern to use for thumbnail sheet files",
+    )
+    g.add_argument(
+        "--thumbnails-vtt-filename",
+        metavar="FILE",
+        default="thumbnails.vtt",
+        type=str,
+        help="WebVTT thumbnail filename",
     )
 
     g = parser.add_argument_group("program options")
@@ -872,6 +948,11 @@ def fix_options(options: Options, technical: Technical) -> None:
         )
 
 
+def jpeg_qscale(quality: int) -> int:
+    """Turn a JPEG quality from 0 to 100 into a value for -qscale:v."""
+    return 31 - quality * 30 // 100
+
+
 def poster(options: Options, technical: Technical) -> None:
     """Create poster."""
     if not options.poster:
@@ -902,10 +983,7 @@ def poster(options: Options, technical: Technical) -> None:
     if options.poster_grayscale:
         vfilter.append("format=gray")
 
-    # Quality
-    quality = options.poster_quality * 30 // 100
-    quality = 30 - quality + 1
-
+    quality = jpeg_qscale(options.poster_quality)
     args = (
         f"# seek to the given position ({options.poster_seek})",
         "-ss",
@@ -998,6 +1076,78 @@ def chapters(options: Options, technical: Technical) -> None:
                 f"\n{idx + 1}\n"
                 f"{webvtt_timestamp(start)} --> {webvtt_timestamp(end)}\n"
                 f"{title}\n"
+            )
+
+
+def thumbnails(options: Options, technical: Technical) -> None:
+    """Create thumbnail sheets and the WebVTT file to use them."""
+    if not options.thumbnails:
+        logger.debug("skip thumbnail creation")
+        return
+    logger.debug("create thumbnails")
+
+    video = technical["video"]
+    duration = float(video["duration"])
+    interval = options.thumbnails_interval
+    columns, rows = options.thumbnails_columns, options.thumbnails_rows
+    twidth, theight = contained_in(
+        (int(video["width"]), int(video["height"])),
+        (options.thumbnails_width, int(options.thumbnails_width / options.ratio)),
+    )
+    count = math.ceil(duration / interval)
+    sheets = math.ceil(count / (columns * rows))
+    logger.info(
+        f"thumbnails are {twidth}x{theight}, {count} of them in {sheets} sheets"
+    )
+
+    vfilter = [
+        f"fps=1/{interval}:eof_action=pass",
+        f"scale={twidth}:{theight}",
+    ]
+    if options.thumbnails_grayscale:
+        vfilter.append("format=gray")
+    vfilter.append(f"tile={columns}x{rows}")
+    quality = jpeg_qscale(options.thumbnails_quality)
+    pattern = options.thumbnails_filename.replace("%", "%%")
+    run(
+        options,
+        "ffmpeg",
+        "# only log errors",
+        "-loglevel",
+        "error",
+        "-hide_banner",
+        "# load input file",
+        "-i",
+        options.input,
+        "# only keep first video stream",
+        "-map",
+        f'0:{video["index"]}',
+        f"# filter to take one frame every {interval}s, scale and tile",
+        "-vf",
+        ",".join(vfilter),
+        f"# request a JPEG quality ~ {options.thumbnails_quality}",
+        "-qscale:v",
+        f"{quality}",
+        "# number the first sheet 0",
+        "-start_number",
+        "0",
+        "# output files",
+        pattern.format(index="%03d"),
+    )
+
+    logger.info(f"write {count} thumbnails to {options.thumbnails_vtt_filename}")
+    with open(options.thumbnails_vtt_filename, "w", encoding="utf-8") as f:
+        f.write("WEBVTT\n")
+        for idx in range(count):
+            sheet, cell = divmod(idx, columns * rows)
+            row, column = divmod(cell, columns)
+            start = idx * interval
+            end = min(start + interval, duration)
+            sheet_name = options.thumbnails_filename.format(index=f"{sheet:03d}")
+            f.write(
+                f"\n{webvtt_timestamp(start)} --> {webvtt_timestamp(end)}\n"
+                f"{sheet_name}#xywh="
+                f"{column * twidth},{row * theight},{twidth},{theight}\n"
             )
 
 
@@ -1442,6 +1592,10 @@ def transcode(options: Options, technical: Technical) -> None:
         logger.info(
             f'      <track kind="chapters" src="{options.chapters_filename}" default>'
         )
+    if options.thumbnails:
+        logger.info(
+            f'      <track kind="metadata" label="thumbnails" src="{options.thumbnails_vtt_filename}">'
+        )
     logger.info("    </video>")
 
 
@@ -1486,6 +1640,7 @@ if __name__ == "__main__":
         # Generate output files
         poster(options, technical)
         chapters(options, technical)
+        thumbnails(options, technical)
         transcode(options, technical)
 
         for f in glob.glob("_*"):

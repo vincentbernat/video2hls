@@ -42,6 +42,12 @@ Specify more bitrates:
                 --video-names '1080p high' '1080p low'
        TearsOfSteel.mp4
 
+Generate thumbnail sheets:
+
+    ./video2hls --thumbnails --thumbnails-interval 10 \
+                --thumbnails-columns 6 --thumbnails-rows 6 \
+       TearsOfSteel.mp4
+
 When using `--debug`, you'll get a detailed explanation of the
 executed commands (and you can copy/paste them):
 
