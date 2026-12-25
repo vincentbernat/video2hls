@@ -54,3 +54,7 @@ executed commands (and you can copy/paste them):
     ./video2hls --debug TearsOfSteel.mp4
 
 [list of supported devices]: https://en.wikipedia.org/wiki/IOS_10#Supported_devices
+
+## Nix
+
+You can run it with `nix run github:vincentbernat/video2hls -- --help`.
